@@ -1,10 +1,10 @@
 //! Comprehensive status, framing, codec, gRPC-Web, Server Reflection, and hostile-fuzz
-//! verification tests for `grpc-core`.
+//! verification tests for `grpc-protocol`.
 
 use core::time::Duration;
 
 use bytes::Bytes;
-use grpc_core::{
+use grpc_protocol::{
     BytesGrpcCodec, GRPC_ACCEPT_ENCODING_HEADER, GRPC_ENCODING_HEADER, GRPC_MESSAGE_HEADER,
     GRPC_STATUS_DETAILS_BIN_HEADER, GRPC_STATUS_HEADER, GRPC_WEB_PROTO_CONTENT_TYPE,
     GRPC_WEB_TEXT_PROTO_CONTENT_TYPE, GrpcCode, GrpcCodec, GrpcFrameDecoder, GrpcResponse,
@@ -183,7 +183,7 @@ fn framing_streaming_decoder_and_codecs() {
 fn json_codec_and_subtype_validation() {
     use std::collections::BTreeMap;
 
-    use grpc_core::JsonGrpcCodec;
+    use grpc_protocol::JsonGrpcCodec;
 
     let mut m = BTreeMap::new();
     m.insert(String::from("k"), String::from("v"));
@@ -212,7 +212,7 @@ fn json_codec_and_subtype_validation() {
 #[cfg(feature = "prost")]
 #[test]
 fn prost_codec_and_subtype_validation() {
-    use grpc_core::ProstGrpcCodec;
+    use grpc_protocol::ProstGrpcCodec;
 
     #[derive(Clone, PartialEq, prost::Message)]
     struct Ping {

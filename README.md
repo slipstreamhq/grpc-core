@@ -1,4 +1,4 @@
-# `grpc-core`
+# `grpc-protocol`
 
 > [!WARNING]
 > **NB: Beta software — use with caution.** This crate is in beta and under active development; public APIs and interfaces may change without further notice prior to `1.0`.
