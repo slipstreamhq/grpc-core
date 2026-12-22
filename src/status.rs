@@ -538,6 +538,70 @@ impl GrpcStatus {
     }
 }
 
+/// Maps a non-200 HTTP status code to its canonical gRPC [`GrpcCode`] per the
+/// gRPC over HTTP/2 specification (`HTTP-to-gRPC Status Code Mapping`).
+#[inline]
+#[must_use]
+pub const fn grpc_code_from_http_status(http_status: u16) -> GrpcCode {
+    match http_status {
+        400 => GrpcCode::Internal,
+        401 => GrpcCode::Unauthenticated,
+        403 => GrpcCode::PermissionDenied,
+        404 => GrpcCode::Unimplemented,
+        429 | 502 | 503 | 504 => GrpcCode::Unavailable,
+        _ => GrpcCode::Unknown,
+    }
+}
+
+/// Resolves the final [`GrpcStatus`] from an HTTP status code, initial response
+/// [`MetadataMap`] headers, and trailing [`MetadataMap`] trailers.
+///
+/// Precedence follows the gRPC HTTP/2 specification:
+/// 1. `grpc-status` in `trailers`
+/// 2. `grpc-status` in initial `headers` (trailers-only responses)
+/// 3. Non-200 HTTP status mapped via [`grpc_code_from_http_status`]
+/// 4. `INTERNAL` when HTTP 200 completed without any `grpc-status` trailer
+#[must_use]
+pub fn resolve_final_grpc_status_metadata(
+    http_status: u16,
+    headers: &MetadataMap,
+    trailers: &MetadataMap,
+) -> GrpcStatus {
+    if let Some(status) = GrpcStatus::from_metadata(trailers) {
+        return status;
+    }
+    if let Some(status) = GrpcStatus::from_metadata(headers) {
+        return status;
+    }
+    if http_status != 200 {
+        let code = grpc_code_from_http_status(http_status);
+        return GrpcStatus::new(code, format!("unexpected HTTP status {http_status}"));
+    }
+    GrpcStatus::internal("missing grpc-status trailer")
+}
+
+/// Resolves the final [`GrpcStatus`] from an [`http::StatusCode`], initial response
+/// [`http::HeaderMap`], and trailing [`http::HeaderMap`].
+#[cfg(feature = "http")]
+#[must_use]
+pub fn resolve_final_grpc_status(
+    http_status: http::StatusCode,
+    headers: &HeaderMap,
+    trailers: &HeaderMap,
+) -> GrpcStatus {
+    if let Some(status) = GrpcStatus::from_headers(trailers) {
+        return status;
+    }
+    if let Some(status) = GrpcStatus::from_headers(headers) {
+        return status;
+    }
+    if http_status != http::StatusCode::OK {
+        let code = grpc_code_from_http_status(http_status.as_u16());
+        return GrpcStatus::new(code, format!("unexpected HTTP status {http_status}"));
+    }
+    GrpcStatus::internal("missing grpc-status trailer")
+}
+
 impl fmt::Display for GrpcStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.message.is_empty() {

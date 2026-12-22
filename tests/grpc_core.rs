@@ -9,12 +9,13 @@ use grpc_protocol::{
     BytesGrpcCodec, GRPC_ACCEPT_ENCODING_HEADER, GRPC_ENCODING_HEADER, GRPC_MESSAGE_HEADER,
     GRPC_STATUS_DETAILS_BIN_HEADER, GRPC_STATUS_HEADER, GRPC_WEB_PROTO_CONTENT_TYPE,
     GRPC_WEB_TEXT_PROTO_CONTENT_TYPE, GrpcCode, GrpcCodec, GrpcFrameDecoder, GrpcResponse,
-    GrpcStatus, GrpcWebMediaType, IndexedDescriptor, MetadataError, MetadataMap,
-    ReflectionRequestKind, decode_grpc_message, decode_grpc_single_frame, decode_grpc_web_trailers,
-    decode_reflection_list_services_response, decode_reflection_request, encode_grpc_frame,
-    encode_grpc_message, encode_grpc_web_trailers, encode_reflection_list_services_request,
-    format_grpc_timeout, handle_reflection_request, is_grpc_content_type,
-    parse_grpc_content_type_subtype, parse_grpc_timeout, parse_grpc_web_content_type,
+    GrpcStatus, GrpcWebMediaType, GrpcWebTextEncoder, IndexedDescriptor, MetadataError,
+    MetadataMap, ReflectionRequestKind, decode_grpc_message, decode_grpc_single_frame,
+    decode_grpc_web_text_body, decode_grpc_web_trailers, decode_reflection_list_services_response,
+    decode_reflection_request, encode_grpc_frame, encode_grpc_message, encode_grpc_web_trailers,
+    encode_reflection_list_services_request, format_grpc_timeout, grpc_code_from_http_status,
+    handle_reflection_request, is_grpc_content_type, parse_grpc_content_type_subtype,
+    parse_grpc_timeout, parse_grpc_web_content_type, resolve_final_grpc_status_metadata,
     validate_grpc_content_type_metadata, validate_grpc_encoding_metadata,
 };
 
@@ -427,5 +428,63 @@ fn hostile_fuzz_all_grpc_parsers_and_metadata_never_panic() {
         let _ = parse_grpc_timeout(&s);
         let mut m = MetadataMap::new();
         let _ = m.append(&s, &s);
+        let _ = decode_grpc_web_text_body(&raw);
     }
+}
+
+#[test]
+fn resolve_final_grpc_status_precedence_and_grpc_web_text_streaming_encoder() {
+    let mut hdrs = MetadataMap::new();
+    let mut trls = MetadataMap::new();
+    // HTTP 200 without grpc-status -> INTERNAL
+    assert_eq!(
+        resolve_final_grpc_status_metadata(200, &hdrs, &trls).code,
+        GrpcCode::Internal
+    );
+    // HTTP 503 -> UNAVAILABLE, 401 -> UNAUTHENTICATED, 404 -> UNIMPLEMENTED
+    assert_eq!(grpc_code_from_http_status(503), GrpcCode::Unavailable);
+    assert_eq!(grpc_code_from_http_status(401), GrpcCode::Unauthenticated);
+    assert_eq!(grpc_code_from_http_status(404), GrpcCode::Unimplemented);
+    assert_eq!(
+        resolve_final_grpc_status_metadata(403, &hdrs, &trls).code,
+        GrpcCode::PermissionDenied
+    );
+    // Trailers-only status in headers wins over HTTP status
+    hdrs.append(GRPC_STATUS_HEADER, "5").unwrap();
+    assert_eq!(
+        resolve_final_grpc_status_metadata(200, &hdrs, &trls).code,
+        GrpcCode::NotFound
+    );
+    // Explicit trailer overrides header
+    trls.append(GRPC_STATUS_HEADER, "0").unwrap();
+    assert_eq!(
+        resolve_final_grpc_status_metadata(200, &hdrs, &trls).code,
+        GrpcCode::Ok
+    );
+
+    // 3-byte aligned streaming gRPC-Web text base64 encoder never inserts mid-stream padding
+    let mut enc = GrpcWebTextEncoder::new();
+    let mut streamed = Vec::new();
+    let part1 = b"A";
+    let part2 = b"BCDE";
+    let trailer = encode_grpc_web_trailers(&trls);
+    assert!(enc.push(part1).is_none());
+    let c1 = enc.push(part2).expect("3-byte aligned chunk");
+    assert!(!c1.contains(&b'='));
+    streamed.extend_from_slice(&c1);
+    let c2 = enc.finish(&trailer);
+    streamed.extend_from_slice(&c2);
+
+    let decoded = decode_grpc_web_text_body(&streamed).expect("valid combined base64");
+    let mut expected = Vec::new();
+    expected.extend_from_slice(part1);
+    expected.extend_from_slice(part2);
+    expected.extend_from_slice(&trailer);
+    assert_eq!(decoded.as_ref(), expected.as_slice());
+
+    // Invalid base64 is rejected cleanly
+    assert_eq!(
+        decode_grpc_web_text_body(b"!!!not-base64!!!").unwrap_err().code,
+        GrpcCode::InvalidArgument
+    );
 }

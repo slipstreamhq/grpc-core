@@ -32,7 +32,10 @@ pub use crate::codec::JsonGrpcCodec;
 pub use crate::codec::ProstGrpcCodec;
 #[cfg(feature = "http")]
 pub use crate::{
-    status::{append_header_map, validate_grpc_content_type_headers, validate_grpc_encoding},
+    status::{
+        append_header_map, resolve_final_grpc_status, validate_grpc_content_type_headers,
+        validate_grpc_encoding,
+    },
     web::{decode_grpc_web_http_trailers, encode_grpc_web_http_trailers},
 };
 pub use crate::{
@@ -53,14 +56,15 @@ pub use crate::{
         GRPC_ACCEPT_ENCODING_HEADER, GRPC_CONTENT_TYPE, GRPC_ENCODING_HEADER, GRPC_MESSAGE_HEADER,
         GRPC_STATUS_DETAILS_BIN_HEADER, GRPC_STATUS_HEADER, GRPC_TIMEOUT_HEADER, GrpcCode,
         GrpcResponse, GrpcStatus, decode_grpc_message, encode_grpc_message, format_grpc_timeout,
-        is_grpc_content_type, parse_grpc_content_type_subtype, parse_grpc_timeout,
-        validate_grpc_content_type, validate_grpc_content_type_metadata,
-        validate_grpc_encoding_metadata, validate_grpc_encoding_value,
+        grpc_code_from_http_status, is_grpc_content_type, parse_grpc_content_type_subtype,
+        parse_grpc_timeout, resolve_final_grpc_status_metadata, validate_grpc_content_type,
+        validate_grpc_content_type_metadata, validate_grpc_encoding_metadata,
+        validate_grpc_encoding_value,
     },
     web::{
         DEFAULT_MAX_GRPC_WEB_RESPONSE_BYTES, GRPC_WEB_CONTENT_TYPE, GRPC_WEB_PROTO_CONTENT_TYPE,
         GRPC_WEB_TEXT_CONTENT_TYPE, GRPC_WEB_TEXT_PROTO_CONTENT_TYPE, GRPC_WEB_TRAILER_FLAG,
-        GrpcWebMediaType, decode_grpc_web_trailers, encode_grpc_web_trailers,
-        parse_grpc_web_content_type,
+        GrpcWebMediaType, GrpcWebTextEncoder, decode_grpc_web_text_body, decode_grpc_web_trailers,
+        encode_grpc_web_trailers, parse_grpc_web_content_type,
     },
 };
