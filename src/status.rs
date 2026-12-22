@@ -1,17 +1,18 @@
 //! Canonical gRPC status codes, trailer/header metadata, percent-encoding,
 //! `Content-Type` & `grpc-encoding` validation, and `grpc-timeout` parsing.
 
+use alloc::{borrow::ToOwned, boxed::Box, format, string::String, vec::Vec};
 use core::{fmt, time::Duration};
-use std::sync::LazyLock;
 
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_NO_PAD},
 };
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue};
+#[cfg(feature = "http")]
+use http::{HeaderMap, HeaderName};
 
-use crate::codec::GrpcCodec;
+use crate::{codec::GrpcCodec, metadata::MetadataMap};
 
 /// Standard gRPC content-type header value (`application/grpc`).
 pub const GRPC_CONTENT_TYPE: &str = "application/grpc";
@@ -55,19 +56,15 @@ pub fn parse_grpc_content_type_subtype(content_type: &str) -> Option<String> {
     }
 }
 
-/// Validates the request `Content-Type` header against `codec.allowed_subtypes()`.
+/// Validates a raw `Content-Type` header value against `codec.allowed_subtypes()`.
 ///
 /// Returns `Ok(subtype)` on match, or `Err(diagnostic_message)` suitable for an HTTP
 /// `415 Unsupported Media Type` response.
-pub fn validate_grpc_content_type_headers<T, C: GrpcCodec<T>>(
-    headers: &HeaderMap,
+pub fn validate_grpc_content_type<T, C: GrpcCodec<T>>(
+    content_type: Option<&str>,
     codec: &C,
 ) -> Result<String, String> {
-    let subtype = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_grpc_content_type_subtype);
-    let Some(subtype) = subtype else {
+    let Some(subtype) = content_type.and_then(parse_grpc_content_type_subtype) else {
         return Err(String::from("unsupported Content-Type for gRPC endpoint"));
     };
     let allowed = codec.allowed_subtypes();
@@ -77,25 +74,61 @@ pub fn validate_grpc_content_type_headers<T, C: GrpcCodec<T>>(
     Ok(subtype)
 }
 
-/// Validates that the request `grpc-encoding` header is absent or `identity`, returning an
+/// Validates the request `content-type` entry in a [`MetadataMap`] against
+/// `codec.allowed_subtypes()`.
+pub fn validate_grpc_content_type_metadata<T, C: GrpcCodec<T>>(
+    headers: &MetadataMap,
+    codec: &C,
+) -> Result<String, String> {
+    validate_grpc_content_type(headers.get("content-type"), codec)
+}
+
+/// Validates the request `Content-Type` header in an [`http::HeaderMap`] against
+/// `codec.allowed_subtypes()`.
+#[cfg(feature = "http")]
+pub fn validate_grpc_content_type_headers<T, C: GrpcCodec<T>>(
+    headers: &HeaderMap,
+    codec: &C,
+) -> Result<String, String> {
+    let ct = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    validate_grpc_content_type(ct, codec)
+}
+
+/// Validates that a `grpc-encoding` value is absent or `identity`, returning an
 /// `UNIMPLEMENTED` [`GrpcStatus`] advertising `grpc-accept-encoding: identity` otherwise.
-pub fn validate_grpc_encoding(headers: &HeaderMap) -> Result<(), GrpcStatus> {
-    let Some(val) = headers.get(GRPC_ENCODING_HEADER) else {
+pub fn validate_grpc_encoding_value(encoding: Option<&str>) -> Result<(), GrpcStatus> {
+    let Some(raw) = encoding else {
         return Ok(());
     };
-    let enc = val.to_str().map(str::trim).unwrap_or("");
+    let enc = raw.trim();
     if enc.is_empty() || enc.eq_ignore_ascii_case("identity") {
         return Ok(());
     }
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        HeaderName::from_static(GRPC_ACCEPT_ENCODING_HEADER),
-        HeaderValue::from_static("identity"),
-    );
+    let mut resp_headers = MetadataMap::new();
+    resp_headers.insert_prevalidated(GRPC_ACCEPT_ENCODING_HEADER, String::from("identity"));
     Err(
         GrpcStatus::unimplemented(format!("unsupported grpc-encoding: {enc}"))
             .with_headers(resp_headers),
     )
+}
+
+/// Validates that `grpc-encoding` inside a [`MetadataMap`] is absent or `identity`.
+pub fn validate_grpc_encoding_metadata(headers: &MetadataMap) -> Result<(), GrpcStatus> {
+    validate_grpc_encoding_value(headers.get(GRPC_ENCODING_HEADER))
+}
+
+/// Validates that the request `grpc-encoding` header in an [`http::HeaderMap`] is absent
+/// or `identity`, returning an `UNIMPLEMENTED` [`GrpcStatus`] advertising
+/// `grpc-accept-encoding: identity` otherwise.
+#[cfg(feature = "http")]
+pub fn validate_grpc_encoding(headers: &HeaderMap) -> Result<(), GrpcStatus> {
+    let Some(val) = headers.get(GRPC_ENCODING_HEADER) else {
+        return Ok(());
+    };
+    let enc = val.to_str().unwrap_or("");
+    validate_grpc_encoding_value(Some(enc))
 }
 
 /// Canonical 17 gRPC status codes defined by the gRPC specification.
@@ -217,6 +250,7 @@ impl GrpcCode {
 }
 
 /// Appends all entries from `src` into `dst`, preserving duplicate keys in order.
+#[cfg(feature = "http")]
 pub fn append_header_map(dst: &mut HeaderMap, src: HeaderMap) {
     let mut current_name: Option<HeaderName> = None;
     for (name_opt, value) in src {
@@ -232,15 +266,15 @@ pub fn append_header_map(dst: &mut HeaderMap, src: HeaderMap) {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct GrpcStatusExtra {
     details: Option<Bytes>,
-    headers: HeaderMap,
-    trailers: HeaderMap,
+    headers: MetadataMap,
+    trailers: MetadataMap,
 }
 
-static EMPTY_HEADER_MAP: LazyLock<HeaderMap> = LazyLock::new(HeaderMap::new);
+static EMPTY_METADATA: MetadataMap = MetadataMap::new();
 
 /// gRPC status carrying a [`GrpcCode`], human-readable message, optional serialized
 /// `google.rpc.Status` details (`grpc-status-details-bin`), and optional custom response
-/// headers/trailers.
+/// headers/trailers stored in a `#![no_std]` [`MetadataMap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrpcStatus {
     /// Canonical gRPC status code.
@@ -283,9 +317,12 @@ impl GrpcStatus {
         self.extra.as_ref().and_then(|e| e.details.as_ref())
     }
 
-    /// Attaches custom HTTP/2 initial response headers to send alongside this status.
+    /// Attaches custom initial response metadata to send alongside this status.
+    ///
+    /// Accepts [`MetadataMap`] (and `http::HeaderMap` when `feature = "http"` is enabled).
     #[must_use]
-    pub fn with_headers(mut self, headers: HeaderMap) -> Self {
+    pub fn with_headers(mut self, headers: impl Into<MetadataMap>) -> Self {
+        let headers = headers.into();
         if !headers.is_empty() {
             self.extra_mut().headers = headers;
         } else if let Some(ref mut ex) = self.extra {
@@ -294,25 +331,28 @@ impl GrpcStatus {
         self
     }
 
-    /// Returns custom HTTP/2 initial response headers attached to this status.
+    /// Returns custom initial response metadata attached to this status.
     #[inline]
-    pub fn headers(&self) -> &HeaderMap {
+    pub fn headers(&self) -> &MetadataMap {
         self.extra
             .as_ref()
-            .map_or(&EMPTY_HEADER_MAP, |e| &e.headers)
+            .map_or(&EMPTY_METADATA, |e| &e.headers)
     }
 
-    /// Takes ownership of any custom HTTP/2 initial response headers attached to this status.
-    pub fn take_headers(&mut self) -> HeaderMap {
+    /// Takes ownership of any custom initial response metadata attached to this status.
+    pub fn take_headers(&mut self) -> MetadataMap {
         self.extra
             .as_mut()
             .map(|e| core::mem::take(&mut e.headers))
             .unwrap_or_default()
     }
 
-    /// Attaches custom HTTP/2 trailers to send alongside `grpc-status`.
+    /// Attaches custom trailers to send alongside `grpc-status`.
+    ///
+    /// Accepts [`MetadataMap`] (and `http::HeaderMap` when `feature = "http"` is enabled).
     #[must_use]
-    pub fn with_trailers(mut self, trailers: HeaderMap) -> Self {
+    pub fn with_trailers(mut self, trailers: impl Into<MetadataMap>) -> Self {
+        let trailers = trailers.into();
         if !trailers.is_empty() {
             self.extra_mut().trailers = trailers;
         } else if let Some(ref mut ex) = self.extra {
@@ -321,16 +361,16 @@ impl GrpcStatus {
         self
     }
 
-    /// Returns custom HTTP/2 trailers attached to this status.
+    /// Returns custom trailers attached to this status.
     #[inline]
-    pub fn trailers(&self) -> &HeaderMap {
+    pub fn trailers(&self) -> &MetadataMap {
         self.extra
             .as_ref()
-            .map_or(&EMPTY_HEADER_MAP, |e| &e.trailers)
+            .map_or(&EMPTY_METADATA, |e| &e.trailers)
     }
 
-    /// Takes ownership of any custom HTTP/2 trailers attached to this status.
-    pub fn take_trailers(&mut self) -> HeaderMap {
+    /// Takes ownership of any custom trailers attached to this status.
+    pub fn take_trailers(&mut self) -> MetadataMap {
         self.extra
             .as_mut()
             .map(|e| core::mem::take(&mut e.trailers))
@@ -340,7 +380,7 @@ impl GrpcStatus {
     /// Consumes this status into `(initial_headers, trailers)` where `trailers` contains all
     /// custom trailers merged with canonical `grpc-status`, `grpc-message`, and
     /// `grpc-status-details-bin` entries.
-    pub fn into_headers_and_trailers(mut self) -> (HeaderMap, HeaderMap) {
+    pub fn into_headers_and_trailers(mut self) -> (MetadataMap, MetadataMap) {
         let initial = self.take_headers();
         let mut trailers = self.take_trailers();
         self.write_status_trailers(&mut trailers);
@@ -428,27 +468,20 @@ impl GrpcStatus {
         Self::new(GrpcCode::Unauthenticated, msg)
     }
 
-    fn write_status_trailers(&self, trailers: &mut HeaderMap) {
-        trailers.insert(
-            HeaderName::from_static(GRPC_STATUS_HEADER),
-            HeaderValue::from_static(self.code.as_header_str()),
-        );
+    fn write_status_trailers(&self, trailers: &mut MetadataMap) {
+        trailers.insert_prevalidated(GRPC_STATUS_HEADER, self.code.as_header_str().to_owned());
         if !self.message.is_empty() {
             let encoded = encode_grpc_message(&self.message);
-            if let Ok(val) = HeaderValue::from_str(&encoded) {
-                trailers.insert(HeaderName::from_static(GRPC_MESSAGE_HEADER), val);
-            }
+            trailers.insert_prevalidated(GRPC_MESSAGE_HEADER, encoded);
         }
         if let Some(details) = self.details() {
             let b64 = BASE64_NO_PAD.encode(details);
-            if let Ok(val) = HeaderValue::from_str(&b64) {
-                trailers.insert(HeaderName::from_static(GRPC_STATUS_DETAILS_BIN_HEADER), val);
-            }
+            trailers.insert_prevalidated(GRPC_STATUS_DETAILS_BIN_HEADER, b64);
         }
     }
 
-    /// Encodes this status into an HTTP/2 trailers [`HeaderMap`].
-    pub fn to_trailers(&self) -> HeaderMap {
+    /// Encodes this status into a `#![no_std]` trailers [`MetadataMap`].
+    pub fn to_trailers(&self) -> MetadataMap {
         let mut trailers = self
             .extra
             .as_ref()
@@ -458,18 +491,24 @@ impl GrpcStatus {
         trailers
     }
 
-    /// Parses a [`GrpcStatus`] from HTTP/2 headers or trailers.
-    pub fn from_headers(map: &HeaderMap) -> Option<Self> {
-        let code_str = map.get(GRPC_STATUS_HEADER)?.to_str().ok()?;
+    /// Encodes this status into an [`http::HeaderMap`] of HTTP/2 trailers.
+    #[cfg(feature = "http")]
+    pub fn to_http_trailers(&self) -> HeaderMap {
+        self.to_trailers()
+            .to_http_headers()
+            .unwrap_or_default()
+    }
+
+    /// Parses a [`GrpcStatus`] from a [`MetadataMap`] of headers or trailers.
+    pub fn from_metadata(map: &MetadataMap) -> Option<Self> {
+        let code_str = map.get(GRPC_STATUS_HEADER)?;
         let code = GrpcCode::from_str_code(code_str);
         let message = map
             .get(GRPC_MESSAGE_HEADER)
-            .and_then(|v| v.to_str().ok())
             .map(decode_grpc_message)
             .unwrap_or_default();
         let details = map
             .get(GRPC_STATUS_DETAILS_BIN_HEADER)
-            .and_then(|v| v.to_str().ok())
             .and_then(|s| {
                 let trimmed = s.trim();
                 BASE64_NO_PAD
@@ -481,8 +520,8 @@ impl GrpcStatus {
         let extra = details.map(|d| {
             Box::new(GrpcStatusExtra {
                 details: Some(d),
-                headers: HeaderMap::new(),
-                trailers: HeaderMap::new(),
+                headers: MetadataMap::new(),
+                trailers: MetadataMap::new(),
             })
         });
         Some(Self {
@@ -490,6 +529,12 @@ impl GrpcStatus {
             message,
             extra,
         })
+    }
+
+    /// Parses a [`GrpcStatus`] from an [`http::HeaderMap`] of headers or trailers.
+    #[cfg(feature = "http")]
+    pub fn from_headers(map: &HeaderMap) -> Option<Self> {
+        Self::from_metadata(&MetadataMap::from_http_headers(map))
     }
 }
 
@@ -509,40 +554,44 @@ impl fmt::Display for GrpcStatus {
     }
 }
 
-impl std::error::Error for GrpcStatus {}
+impl core::error::Error for GrpcStatus {}
 
-/// Unary or client-streaming gRPC response carrying custom HTTP/2 response headers and trailers.
+/// Unary or client-streaming gRPC response carrying custom response headers and trailers.
 #[derive(Debug, Clone)]
 pub struct GrpcResponse<T> {
     /// Decoded response message payload.
     pub payload: T,
-    /// Custom HTTP/2 initial response headers / metadata.
-    pub headers: HeaderMap,
-    /// Custom HTTP/2 response trailers appended alongside `grpc-status: 0`.
-    pub trailers: HeaderMap,
+    /// Custom initial response headers / metadata.
+    pub headers: MetadataMap,
+    /// Custom response trailers appended alongside `grpc-status: 0`.
+    pub trailers: MetadataMap,
 }
 
 impl<T> GrpcResponse<T> {
     /// Wraps `payload` with empty custom headers and trailers.
-    pub fn new(payload: T) -> Self {
+    pub const fn new(payload: T) -> Self {
         Self {
             payload,
-            headers: HeaderMap::new(),
-            trailers: HeaderMap::new(),
+            headers: MetadataMap::new(),
+            trailers: MetadataMap::new(),
         }
     }
 
-    /// Attaches custom HTTP/2 initial response headers.
+    /// Attaches custom initial response headers.
+    ///
+    /// Accepts [`MetadataMap`] (and `http::HeaderMap` when `feature = "http"` is enabled).
     #[must_use]
-    pub fn with_headers(mut self, headers: HeaderMap) -> Self {
-        self.headers = headers;
+    pub fn with_headers(mut self, headers: impl Into<MetadataMap>) -> Self {
+        self.headers = headers.into();
         self
     }
 
-    /// Attaches custom HTTP/2 trailing metadata.
+    /// Attaches custom trailing metadata.
+    ///
+    /// Accepts [`MetadataMap`] (and `http::HeaderMap` when `feature = "http"` is enabled).
     #[must_use]
-    pub fn with_trailers(mut self, trailers: HeaderMap) -> Self {
-        self.trailers = trailers;
+    pub fn with_trailers(mut self, trailers: impl Into<MetadataMap>) -> Self {
+        self.trailers = trailers.into();
         self
     }
 }

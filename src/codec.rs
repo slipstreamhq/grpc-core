@@ -1,5 +1,9 @@
 //! Pluggable message codecs for gRPC request and response payloads.
 
+use alloc::vec::Vec;
+#[cfg(any(feature = "json", feature = "prost"))]
+use alloc::format;
+
 use crate::status::GrpcStatus;
 
 /// Pluggable encoder/decoder trait for gRPC request and response messages.
@@ -35,7 +39,7 @@ impl GrpcCodec<Vec<u8>> for BytesGrpcCodec {
 }
 
 /// JSON-backed [`GrpcCodec`] for any `serde::Serialize + DeserializeOwned` message type
-/// (opt-in `json` feature).
+/// (opt-in `json` feature; `#![no_std]` + `alloc` compatible).
 #[cfg(feature = "json")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JsonGrpcCodec;
@@ -46,8 +50,10 @@ where
     T: serde::Serialize + serde::de::DeserializeOwned + 'static,
 {
     fn encode(&self, value: &T, out: &mut Vec<u8>) -> Result<(), GrpcStatus> {
-        serde_json::to_writer(out, value)
-            .map_err(|err| GrpcStatus::internal(format!("JSON gRPC encode failed: {err}")))
+        let encoded = serde_json::to_vec(value)
+            .map_err(|err| GrpcStatus::internal(format!("JSON gRPC encode failed: {err}")))?;
+        out.extend_from_slice(&encoded);
+        Ok(())
     }
 
     fn decode(&self, bytes: &[u8]) -> Result<T, GrpcStatus> {
@@ -60,7 +66,8 @@ where
     }
 }
 
-/// Protobuf [`GrpcCodec`] powered by `prost::Message` (opt-in `prost` feature).
+/// Protobuf [`GrpcCodec`] powered by `prost::Message` (opt-in `prost` feature;
+/// `#![no_std]` + `alloc` compatible).
 #[cfg(feature = "prost")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProstGrpcCodec;

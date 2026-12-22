@@ -1,7 +1,7 @@
 //! Zero-codegen gRPC Server Reflection (`v1` & `v1alpha`) protobuf wire codec and
 //! `FileDescriptorProto` symbol indexer.
 
-use std::collections::BTreeSet;
+use alloc::{borrow::ToOwned, collections::BTreeSet, format, string::String, vec::Vec};
 
 use bytes::Bytes;
 

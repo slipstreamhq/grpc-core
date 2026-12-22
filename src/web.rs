@@ -1,9 +1,13 @@
-//! Pure gRPC-Web media-type parsing and `0x80` trailer frame encoding/decoding.
+//! Pure `#![no_std]` gRPC-Web media-type parsing and `0x80` trailer frame
+//! encoding/decoding, plus optional `http::HeaderMap` bridge helpers.
+
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http::{HeaderMap, HeaderName, HeaderValue};
+#[cfg(feature = "http")]
+use http::HeaderMap;
 
-use crate::status::GrpcStatus;
+use crate::{metadata::MetadataMap, status::GrpcStatus};
 
 /// Binary gRPC-Web MIME type (`application/grpc-web`).
 pub const GRPC_WEB_CONTENT_TYPE: &str = "application/grpc-web";
@@ -65,17 +69,15 @@ pub fn parse_grpc_web_content_type(content_type: &str) -> Option<GrpcWebMediaTyp
     }
 }
 
-/// Encodes an HTTP/2 [`HeaderMap`] of gRPC trailers into a gRPC-Web `0x80` trailer frame
+/// Encodes a [`MetadataMap`] of gRPC trailers into a gRPC-Web `0x80` trailer frame
 /// (`[0x80, u32_be_len, "name: value\r\n"...]`).
-pub fn encode_grpc_web_trailers(trailers: &HeaderMap) -> Bytes {
+pub fn encode_grpc_web_trailers(trailers: &MetadataMap) -> Bytes {
     let mut payload = Vec::new();
     for (name, val) in trailers {
-        if let Ok(val_str) = val.to_str() {
-            payload.extend_from_slice(name.as_str().as_bytes());
-            payload.extend_from_slice(b": ");
-            payload.extend_from_slice(val_str.as_bytes());
-            payload.extend_from_slice(b"\r\n");
-        }
+        payload.extend_from_slice(name.as_bytes());
+        payload.extend_from_slice(b": ");
+        payload.extend_from_slice(val.as_bytes());
+        payload.extend_from_slice(b"\r\n");
     }
     let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
     let mut frame = BytesMut::with_capacity(5 + payload.len());
@@ -85,8 +87,8 @@ pub fn encode_grpc_web_trailers(trailers: &HeaderMap) -> Bytes {
     frame.freeze()
 }
 
-/// Decodes a gRPC-Web `0x80` trailer frame back into an HTTP [`HeaderMap`].
-pub fn decode_grpc_web_trailers(frame: &[u8]) -> Result<HeaderMap, GrpcStatus> {
+/// Decodes a gRPC-Web `0x80` trailer frame back into a [`MetadataMap`].
+pub fn decode_grpc_web_trailers(frame: &[u8]) -> Result<MetadataMap, GrpcStatus> {
     if frame.len() < 5 {
         return Err(GrpcStatus::invalid_argument(
             "truncated gRPC-Web trailer frame",
@@ -105,7 +107,7 @@ pub fn decode_grpc_web_trailers(frame: &[u8]) -> Result<HeaderMap, GrpcStatus> {
     }
     let body = core::str::from_utf8(&frame[5..5 + declared_len])
         .map_err(|_| GrpcStatus::invalid_argument("non-UTF8 gRPC-Web trailer block"))?;
-    let mut map = HeaderMap::new();
+    let mut map = MetadataMap::new();
     for line in body.split("\r\n") {
         if line.is_empty() {
             continue;
@@ -115,11 +117,23 @@ pub fn decode_grpc_web_trailers(frame: &[u8]) -> Result<HeaderMap, GrpcStatus> {
                 "malformed gRPC-Web trailer line",
             ));
         };
-        let name = HeaderName::from_bytes(name_s.trim().as_bytes())
-            .map_err(|_| GrpcStatus::invalid_argument("invalid gRPC-Web trailer header name"))?;
-        let val = HeaderValue::from_str(val_s.trim())
-            .map_err(|_| GrpcStatus::invalid_argument("invalid gRPC-Web trailer header value"))?;
-        map.append(name, val);
+        map.append(name_s.trim(), val_s.trim()).map_err(|_| {
+            GrpcStatus::invalid_argument("invalid gRPC-Web trailer header name or value")
+        })?;
     }
     Ok(map)
+}
+
+/// Encodes an [`http::HeaderMap`] of gRPC trailers into a gRPC-Web `0x80` trailer frame.
+#[cfg(feature = "http")]
+pub fn encode_grpc_web_http_trailers(trailers: &HeaderMap) -> Bytes {
+    encode_grpc_web_trailers(&MetadataMap::from_http_headers(trailers))
+}
+
+/// Decodes a gRPC-Web `0x80` trailer frame directly into an [`http::HeaderMap`].
+#[cfg(feature = "http")]
+pub fn decode_grpc_web_http_trailers(frame: &[u8]) -> Result<HeaderMap, GrpcStatus> {
+    let meta = decode_grpc_web_trailers(frame)?;
+    meta.to_http_headers()
+        .map_err(|_| GrpcStatus::invalid_argument("invalid HTTP header in gRPC-Web trailers"))
 }

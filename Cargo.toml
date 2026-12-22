@@ -1,25 +1,27 @@
 [package]
 name         = "grpc-protocol"
-version      = "0.1.0"
+version      = "0.2.0"
 edition      = "2024"
 rust-version = "1.92"
 license      = "Apache-2.0 OR MIT"
 authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
 repository   = "https://github.com/slipstreamhq/grpc-core"
 readme       = "README.md"
-description  = "Pure-Rust, runtime-agnostic sans-IO gRPC, gRPC-Web, and Server Reflection core: canonical status codes & rich error details, grpc-timeout parsing, 5-byte length-prefixed framing, pluggable codecs (bytes, optional JSON/prost), gRPC-Web 0x80 trailer framing, and zero-codegen protobuf reflection."
-keywords     = ["grpc", "grpc-web", "reflection", "sans-io", "protocol"]
-categories   = ["network-programming", "encoding", "web-programming"]
+description  = "Pure-Rust, #![no_std] + alloc, runtime-agnostic sans-IO gRPC, gRPC-Web, and Server Reflection core: canonical status codes & rich error details, MetadataMap, grpc-timeout parsing, 5-byte length-prefixed framing, pluggable codecs (bytes, optional JSON/prost), gRPC-Web 0x80 trailer framing, and zero-codegen protobuf reflection."
+keywords     = ["grpc", "grpc-web", "reflection", "sans-io", "no-std"]
+categories   = ["network-programming", "encoding", "web-programming", "no-std"]
 
 [features]
-default = []
+default = ["std", "http"]
+std     = ["bytes/std", "base64/std", "serde?/std", "serde_json?/std", "prost?/std"]
+http    = ["std", "dep:http"]
 json    = ["dep:serde", "dep:serde_json"]
 prost   = ["dep:prost"]
 
 [dependencies]
-base64     = "0.22"
-bytes      = "1"
-http       = "1"
-prost      = { version = "0.14", optional = true }
-serde      = { version = "1", optional = true }
-serde_json = { version = "1", optional = true }
+base64     = { version = "0.22", default-features = false, features = ["alloc"] }
+bytes      = { version = "1", default-features = false }
+http       = { version = "1", optional = true }
+prost      = { version = "0.14", default-features = false, features = ["derive"], optional = true }
+serde      = { version = "1", default-features = false, features = ["alloc"], optional = true }
+serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }

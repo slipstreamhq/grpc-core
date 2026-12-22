@@ -1,5 +1,6 @@
 //! 5-byte length-prefixed gRPC message wire framing (`[compressed: u8, len: u32_be, payload]`).
 
+use alloc::format;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::status::GrpcStatus;
